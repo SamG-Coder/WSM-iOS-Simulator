@@ -9,7 +9,6 @@
 #include "wsm/services.hpp"
 #include "wsm/app_registry.hpp"
 #include "wsm/guest_bridge.hpp"
-#include "wsm/shell_integration.hpp"
 #include "wsm/protocol.hpp"
 #include "wsm/provisioner.hpp"
 #include "wsm/webdav_server.hpp"
@@ -18,10 +17,8 @@
 #include "wsm/app_installer.hpp"
 #include "wsm/diagnostic_output.hpp"
 #include "wsm/reims_registry.hpp"
-#include "wsm/usb_passthrough.hpp"
 #include "wsm/runtime_storage.hpp"
 #include "wsm/runtime_idle.hpp"
-#include "wsm/updater.hpp"
 #include "wsm/version.hpp"
 #include "wsm/vm_guest_detect.hpp"
 #include <shobjidl.h>
@@ -198,8 +195,6 @@ std::string url_decode(const std::string& s) {
 // The app's icon as PNG: the PNG payload stored inside the .ico written at import time.
 std::string icon_png_cached(const std::string& root, const wsm::runtime::AppBundleInfo& info) {
     std::string ico = root + "\\runtime\\apps\\icons\\" + info.id + ".ico";
-    if (!std::filesystem::exists(ico) && !info.icon_path.empty())
-        wsm::runtime::convert_icns_to_ico(info.icon_path, ico);
     std::ifstream f(ico, std::ios::binary);
     if (!f) return {};
     std::string d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -593,23 +588,12 @@ int main() {
     wsm::runtime::AppRegistry apps(wsm_root + "\\runtime\\config\\apps.json");
     apps.load();
 
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     wsm::runtime::GuestBridge guest_bridge(compositor, clipboard, audio);
-    // Mac app windows on the Windows desktop (window list over SSH, pixels and input over QMP).
+    // iOS Simulator window streamer (window list over SSH, pixels and input over VNC/QMP).
     wsm::runtime::WindowStreamer streamer(compositor, wsm_root);
-    std::mutex apps_mu;  // the registry is shared by HTTP requests and the installer thread
+    std::mutex apps_mu;
     wsm::runtime::AppInstaller installer(wsm_root, runtime, streamer, apps, apps_mu);
-    wsm::runtime::Updater updater(wsm_root);
-    // Update checks: first a few minutes after start (never competing with a cold boot), then
-    // the updater's own once-a-day rule; automatic installs only while macOS is stopped.
-    std::thread([&] {
-        Sleep(3 * 60 * 1000);
-        for (;;) {
-            const bool stopped = runtime.status().pid == 0 && !provisioner.busy() && !installer.busy() &&
-                                 !std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running");
-            updater.tick(stopped);
-            Sleep(10 * 60 * 1000);
-        }
-    }).detach();
 
     wsm::compositor::InputCallbacks input_cbs{};
     input_cbs.on_key = [&](const wsm::proto::InputKeyEvent& ev) {
@@ -709,34 +693,22 @@ int main() {
     const std::string auto_start_file = wsm_root + "\\runtime\\config\\auto-start";
     const auto configure_startup = [&](bool enabled) {
         wchar_t me[MAX_PATH]{}; GetModuleFileNameW(nullptr, me, MAX_PATH);
-        const std::string launcher = std::filesystem::path(me).parent_path().string() + "\\wsmlaunch.exe";
-        const std::string expected = "\"" + launcher + "\" --background";
+        const std::string expected = "\"" + std::filesystem::path(me).string() + "\"";
         HKEY run{};
         if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
                             KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &run, nullptr) != ERROR_SUCCESS) return false;
         LONG result = ERROR_SUCCESS;
         if (enabled) {
-            result = RegSetValueExA(run, "WSM", 0, REG_SZ, reinterpret_cast<const BYTE*>(expected.c_str()),
+            result = RegSetValueExA(run, "WSM-iOSSim", 0, REG_SZ, reinterpret_cast<const BYTE*>(expected.c_str()),
                                     static_cast<DWORD>(expected.size() + 1));
         } else {
-            char value[4096]{}; DWORD type = 0, size = sizeof(value);
-            if (RegQueryValueExA(run, "WSM", nullptr, &type, reinterpret_cast<BYTE*>(value), &size) == ERROR_SUCCESS &&
-                type == REG_SZ && size > 0 && size < sizeof(value) && _stricmp(value, expected.c_str()) == 0)
-                result = RegDeleteValueA(run, "WSM");
+            RegDeleteValueA(run, "WSM-iOSSim");
+            RegDeleteValueA(run, "WSM");
         }
         RegCloseKey(run);
         return result == ERROR_SUCCESS;
     };
-    // Register file associations; automatic startup is an explicit user preference.
-    {
-        wchar_t me[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, me, MAX_PATH);
-        std::string bin = std::filesystem::path(me).parent_path().string();
-        std::string launcher = bin + "\\wsmlaunch.exe";
-        std::string assoc_err;
-        wsm::runtime::register_windows_shell_associations(launcher, assoc_err);
-        configure_startup(std::filesystem::exists(auto_start_file));
-    }
+    configure_startup(std::filesystem::exists(auto_start_file));
 
     std::atomic<bool> app_scan_busy{false};
     std::atomic<uint64_t> foreground_requests{0};
@@ -1069,66 +1041,71 @@ int main() {
             std::string html = read_file_text(ui_dir + "\\setup.html");
             resp = html.empty() ? http_response(404, "Not Found", "Setup not found", "text/plain")
                                 : http_response(200, "OK", html, "text/html; charset=utf-8");
-        } else if ((method == "GET" && path == "/api/usb/devices") ||
-                   (method == "POST" && (path == "/api/usb/attach" || path == "/api/usb/detach"))) {
-            // These QMP devices last only for the current QEMU process.
-            static std::string usb_vm_pid;
-            static std::set<std::string> attached_usb;
-            std::string pid = read_file_text(wsm_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\qemu.pid");
-            if (pid != usb_vm_pid) { attached_usb.clear(); usb_vm_pid = pid; }
-            std::vector<wsm::runtime::UsbAppleDevice> devices;
-            if (!wsm::runtime::enumerate_apple_usb(wsm_root, devices)) {
-                resp = http_response(503, "Service Unavailable", "{\"ok\":false,\"error\":\"USB support is unavailable in this runtime.\"}");
-            } else if (method == "GET") {
-                std::ostringstream out; out << "{\"ok\":true,\"devices\":[";
-                bool first = true;
-                for (const auto& d : devices) {
-                    const std::string id = std::to_string(d.bus) + "-" + std::to_string(d.address) + "-" + std::to_string(d.product);
-                    if (!first) out << ','; first = false;
-                    out << "{\"bus\":" << d.bus << ",\"address\":" << d.address << ",\"product\":" << d.product
-                        << ",\"vendor\":" << d.vendor << ",\"kind\":\"" << (d.bluetooth ? "bluetooth" : "apple") << "\""
-                        << ",\"attached\":" << (attached_usb.count(id) ? "true" : "false") << '}';
-                }
-                out << "]}"; resp = http_response(200, "OK", out.str());
+        } else if (method == "GET" && path == "/api/simulator/devices") {
+            std::string out;
+            if (!streamer.watching()) {
+                resp = http_response(503, "Service Unavailable", "{\"ok\":false,\"error\":\"Runtime is not ready yet.\"}");
+            } else if (streamer.quick("xcrun simctl list devices --json 2>/dev/null", &out, 15000) == 0 && !out.empty() && out.find('{') != std::string::npos) {
+                resp = http_response(200, "OK", out);
             } else {
-                unsigned bus = 0, address = 0, product = 0, vendor = 0x05ac; std::string extra;
-                std::istringstream body(extract_http_body(req));
-                bool valid = bool(body >> bus >> address >> product) && bus <= 255 && address <= 255 && product <= 65535;
-                if (valid && (body >> vendor)) valid = vendor <= 65535 && !(body >> extra);
-                unsigned found = 0;
-                for (const auto& d : devices) if (d.bus == bus && d.address == address && d.product == product && d.vendor == vendor) ++found;
-                const std::string id = std::to_string(bus) + "-" + std::to_string(address) + "-" + std::to_string(product);
-                const std::string qid = "wsmusb_" + std::to_string(bus) + "_" + std::to_string(address) + "_" + std::to_string(product);
-                bool attach = path == "/api/usb/attach";
-                if (!valid || (found != 1 && attach) || pid.empty() ||
-                    std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running") ||
-                    (attach && attached_usb.count(id)) || (!attach && !attached_usb.count(id))) {
-                    resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"Device unavailable. Refresh the list and start macOS.\"}");
-                } else {
-                    const std::string command = attach ?
-                        "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"bus\":\"xhci.0\",\"id\":\"" + qid + "\",\"hostbus\":" + std::to_string(bus) + ",\"hostaddr\":" + std::to_string(address) + ",\"vendorid\":" + std::to_string(vendor) + ",\"productid\":" + std::to_string(product) + "}}" :
-                        "{\"execute\":\"device_del\",\"arguments\":{\"id\":\"" + qid + "\"}}";
-                    std::string result;
-                    wsm::core::QmpUnixClient qmp(wsm_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\qmp.sock");
-                    bool ok = qmp.execute(command, result, 10000) && result.find("\"return\"") != std::string::npos;
-                    if (!ok && attach) {
-                        // Bus/address as QEMU's libusb backend sees them may still differ (a
-                        // re-plugged phone): the one matching device by vendor and product id.
-                        unsigned same = 0;
-                        for (const auto& d : devices) if (d.vendor == vendor && d.product == product) ++same;
-                        if (same == 1) {
-                            const std::string by_id = "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"bus\":\"xhci.0\",\"id\":\"" + qid +
-                                "\",\"vendorid\":" + std::to_string(vendor) + ",\"productid\":" + std::to_string(product) + "}}";
-                            result.clear();
-                            ok = qmp.execute(by_id, result, 10000) && result.find("\"return\"") != std::string::npos;
-                        }
+                resp = http_response(503, "Service Unavailable", "{\"ok\":false,\"error\":\"Xcode / simctl not available in the macOS runtime yet.\"}");
+            }
+        } else if (method == "POST" && (path == "/api/simulator/launch" || path == "/api/simulator/shutdown" || path == "/api/simulator/erase")) {
+            std::string udid = extract_http_body(req);
+            while (!udid.empty() && (udid.back() == '\r' || udid.back() == '\n' || udid.back() == ' ')) udid.pop_back();
+            bool valid_udid = udid.empty() || udid == "booted" || udid == "all";
+            if (!valid_udid && udid.size() == 36) {
+                valid_udid = true;
+                for (char c : udid) if (!(std::isxdigit(static_cast<unsigned char>(c)) || c == '-')) valid_udid = false;
+            }
+            if (!valid_udid) {
+                resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid device UDID.\"}");
+            } else {
+                std::string run_err;
+                if (path == "/api/simulator/launch") {
+                    foreground_requests.fetch_add(1);
+                    if (!runtime.ensure_running(run_err)) {
+                        resp = http_response(503, "Service Unavailable", "{\"ok\":false,\"error\":\"" + json_escape_str(run_err) + "\"}");
+                    } else {
+                        std::string open_sim = "SIM=\"$(xcode-select -p 2>/dev/null)/Applications/Simulator.app\"; "
+                                               "if [ -d \"$SIM\" ]; then open -a \"$SIM\"";
+                        std::string cmd = udid.empty()
+                            ? open_sim + "; else open -b com.apple.iphonesimulator; fi"
+                            : "xcrun simctl boot " + udid + " 2>/dev/null; " + open_sim + " --args -CurrentDeviceUDID " + udid +
+                              "; else open -b com.apple.iphonesimulator --args -CurrentDeviceUDID " + udid + "; fi";
+                        std::thread([&streamer, cmd] {
+                            for (int i = 0; i < 60 && !streamer.watching(); ++i) Sleep(500);
+                            if (streamer.watching()) {
+                                streamer.quick(cmd, nullptr, 30000);
+                                streamer.tune_simulators();
+                            }
+                        }).detach();
+                        resp = http_response(200, "OK", "{\"ok\":true}");
                     }
-                    if (!ok) std::cerr << "[wsmd] USB " << (attach ? "attach" : "detach") << " failed: " << result << "\n";
-                    if (ok) { if (attach) attached_usb.insert(id); else attached_usb.erase(id); }
-                    resp = http_response(ok ? 200 : 409, ok ? "OK" : "Conflict", ok ? "{\"ok\":true}" :
-                        "{\"ok\":false,\"error\":\"Could not connect the device. It may need a compatible WinUSB driver or be in use by Windows.\"}");
+                } else {
+                    const std::string action = (path == "/api/simulator/shutdown") ? "shutdown" : "erase";
+                    const std::string target = udid.empty() ? "all" : udid;
+                    std::string out;
+                    int rc = streamer.watching() ? streamer.quick("xcrun simctl " + action + " " + target, &out, 30000) : -1;
+                    resp = http_response(rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error",
+                                         rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"" + json_escape_str(out) + "\"}");
                 }
             }
+        } else if (method == "POST" && path == "/api/simulator/openurl") {
+            std::string url = extract_http_body(req);
+            while (!url.empty() && (url.back() == '\r' || url.back() == '\n' || url.back() == ' ')) url.pop_back();
+            bool safe = !url.empty() && url.size() < 2048 && url.find('\'') == std::string::npos && url.find('\n') == std::string::npos;
+            if (!safe || !streamer.watching()) {
+                resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid URL or runtime not ready.\"}");
+            } else {
+                std::string out;
+                int rc = streamer.quick("xcrun simctl openurl booted '" + url + "'", &out, 15000);
+                resp = http_response(rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error",
+                                     rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"" + json_escape_str(out) + "\"}");
+            }
+        } else if (method == "POST" && path == "/api/simulator/tune") {
+            streamer.tune_simulators();
+            resp = http_response(200, "OK", "{\"ok\":true}");
         } else if (method == "GET" && path == "/api/setup/plan") {
             auto p = provisioner.plan();
             const auto storage_utf8 = wsm::runtime::runtime_storage_path(wsm_root).u8string();
@@ -1381,26 +1358,6 @@ int main() {
             } else {
                 resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(res_err) + "\"}");
             }
-        } else if (method == "GET" && path == "/api/update/status") {
-            resp = http_response(200, "OK", updater.state_json());
-        } else if (method == "POST" && path == "/api/update/check") {
-            updater.check_async();
-            resp = http_response(200, "OK", "{\"ok\":true}");
-        } else if (method == "POST" && path == "/api/update/auto") {
-            const std::string value = extract_http_body(req);
-            if (value != "on" && value != "off") resp = http_response(400, "Bad Request", "{\"ok\":false}");
-            else { updater.set_automatic(value == "on"); resp = http_response(200, "OK", "{\"ok\":true}"); }
-        } else if (method == "POST" && path == "/api/update/install") {
-            // The installer replaces WSM's programs only while macOS is stopped: shut it down
-            // the same way Settings > Shut down does, then hand over to the installer.
-            std::string upd_err;
-            if (provisioner.busy() || installer.busy()) upd_err = "Wait until setup or the app installation has finished.";
-            if (upd_err.empty() && runtime.status().pid) {
-                if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
-                if (!runtime.shutdown(upd_err) && upd_err.empty()) upd_err = "macOS didn't shut down.";
-            }
-            if (upd_err.empty() && updater.install(upd_err)) resp = http_response(200, "OK", "{\"ok\":true}");
-            else resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(upd_err) + "\"}");
         } else if (method == "POST" && path == "/api/vm/compact") {
             // Settings > Free up space: done the next time no Mac app is open for a few minutes.
             std::ofstream(wsm_root + "\\runtime\\config\\compact-pending") << "asked\n";
@@ -1536,10 +1493,6 @@ int main() {
             wsm::runtime::AppBundleInfo info;
             std::string imp_err;
             if (apps.register_app(app_path, info, imp_err)) {
-                std::string ico_out = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + info.id + ".ico";
-                if (!info.icon_path.empty()) wsm::runtime::convert_icns_to_ico(info.icon_path, ico_out);
-                std::string lnk;
-                wsm::runtime::create_app_start_menu_shortcut(info.name, info.id, ico_out, lnk);
                 resp = http_response(200, "OK", "{\"ok\":true,\"id\":\"" + json_escape_str(info.id) + "\",\"name\":\"" + json_escape_str(info.name) + "\"}");
             } else {
                 resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(imp_err) + "\"}");
@@ -1607,7 +1560,6 @@ int main() {
             std::string app_id = extract_http_body(req);
             wsm::runtime::AppBundleInfo gone;
             if (apps.find(app_id, gone)) {
-                wsm::runtime::remove_app_shortcuts(gone.name, gone.id);
                 // Remove the app from the runtime too (only bundles WSM installed in /Applications).
                 // Apps that ship with macOS (Safari, …) are only taken off the library.
                 if (gone.id.rfind("com.apple.", 0) != 0 &&

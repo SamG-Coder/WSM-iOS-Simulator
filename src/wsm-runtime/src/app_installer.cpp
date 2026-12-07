@@ -1,6 +1,5 @@
 #include "wsm/app_installer.hpp"
 #include "wsm/guest_app_path.hpp"
-#include "wsm/shell_integration.hpp"
 
 #include <windows.h>
 
@@ -317,8 +316,8 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
         return;
     }
 
-    // 4. Icons, registry, shortcuts.
-    set(85, "Adding to Start menu and Desktop");
+    // 4. Icons and registry.
+    set(85, "Registering app");
     std::vector<std::string> ids, names;
     for (auto& a : found) {
         std::string png = root_ + "\\runtime\\apps\\icons\\" + a.id + ".png";
@@ -339,8 +338,6 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
             registry_.upsert(info);
             registry_.save();
         }
-        std::string lnk;
-        create_app_start_menu_shortcut(a.name, a.id, fs::exists(ico, ec) ? ico : std::string(), lnk);
         ids.push_back(a.id);
         names.push_back(a.name);
     }

@@ -4,7 +4,6 @@
 #include "wsm/services.hpp"
 #include "wsm/app_registry.hpp"
 #include "wsm/guest_bridge.hpp"
-#include "wsm/shell_integration.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -176,8 +175,6 @@ int main() {
         std::ofstream f("F:\\WSM\\cache\\tmp\\test.icns", std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(icns.data()), icns.size());
         f.close();
-        WSM_CHECK(wsm::runtime::convert_icns_to_ico("F:\\WSM\\cache\\tmp\\test.icns", "F:\\WSM\\cache\\tmp\\test.ico"));
-        WSM_CHECK(std::filesystem::file_size("F:\\WSM\\cache\\tmp\\test.ico") == 22 + 16);
     }
 
     std::cout << "[test] ALL 8 CORE & INTEGRATION TESTS PASSED!\n";

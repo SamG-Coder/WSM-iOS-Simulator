@@ -18,7 +18,6 @@
 #include "wsm/window_pixels.hpp"
 #include "wsm/input_batches.hpp"
 #include "wsm/window_focus.hpp"
-#include "wsm/updater.hpp"
 #include "wsm/ssh_port.hpp"
 #include <windows.h>
 #include <cstdlib>
@@ -32,8 +31,6 @@ bool change_runtime_password_with_runner(const std::string&, const std::string&,
                                          int (*)(const std::string&, const std::string&));
 bool reconcile_runtime_password_with_runner(const std::string&, std::string&,
                                             int (*)(const std::string&, const std::string&));
-bool create_app_shortcuts_in(const std::string&, const std::string&, const std::string&,
-                             const std::filesystem::path&, const std::filesystem::path&, std::string&);
 }
 namespace fs = std::filesystem;
 static int guest_result = 0;
@@ -62,9 +59,6 @@ int main() {
     CHECK(clicks.size() == 4 && clicks[0] == "click-position,left-down");
     CHECK(clicks[1] == "left-up" && clicks[2] == "right-down" && clicks[3] == "right-up");
     CHECK(synchronized_input_batches({"Mfirst", "Mlast"}) == std::vector<std::string>{"last"});
-    CHECK(compare_versions("0.2.5", "0.2.4") == 1 && compare_versions("v0.2.4", "0.2.4") == 0);
-    CHECK(compare_versions("0.10.0", "0.9.9") == 1 && compare_versions("0.2", "0.2.1") == -1);
-    CHECK(compare_versions("0.3.0-beta", "0.3.0") == 0);
     CHECK(pick_free_ssh_port(0) > 0);
     {
         const std::string up = "{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"wheel-up\"}},{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"wheel-up\"}}";
@@ -435,19 +429,6 @@ int main() {
     CHECK(fs::exists(redirected / "report.txt"));
     { std::ifstream in(redirected / "report.txt"); std::string content; std::getline(in, content); CHECK(content == "setup log content"); }
     CHECK(!write_diagnostic_report({root / "missing-desktop"}, "report.txt", "x", report_path));
-    const auto programs = root / "start", desktop = root / "desktop";
-    fs::create_directories(programs); fs::create_directories(desktop);
-    { std::ofstream(programs / "Sketch.lnk") << "existing Windows shortcut";
-      std::ofstream(desktop / "Sketch.lnk") << "existing Windows shortcut"; }
-    std::string link;
-    CHECK(create_app_shortcuts_in("Sketch", "com.example.sketch", "", programs, desktop, link));
-    CHECK(fs::exists(programs / "Sketch (macOS).lnk"));
-    CHECK(fs::exists(desktop / "Sketch (macOS).lnk"));
-    { std::ifstream f(desktop / "Sketch.lnk"); std::string content; std::getline(f, content); CHECK(content == "existing Windows shortcut"); }
-    CHECK(create_app_shortcuts_in("Sketch", "com.example.sketch", "", programs, desktop, link));
-    CHECK(!fs::exists(desktop / "Sketch (macOS 2).lnk"));
-    CHECK(create_app_shortcuts_in("Čarobnjak", "com.example.unicode", "", programs, desktop, link));
-    CHECK(fs::exists(desktop / L"Čarobnjak.lnk"));
     const auto db = (root / "apps.json").string();
     AppRegistry apps(db);
     AppBundleInfo app; app.id = "com.example.app"; app.name = "An \"App\" {Example}";
@@ -499,10 +480,6 @@ int main() {
     CHECK(change_runtime_password_with_runner(root.string(), "fourth password 000", error, fake_guest));
     CHECK(!fs::exists(pending_file));
     CHECK(read_runtime_password(root.string(), value, error) && value == "fourth password 000");
-    fs::remove(programs / "Sketch.lnk"); fs::remove(programs / "Sketch (macOS).lnk");
-    fs::remove(desktop / "Sketch.lnk"); fs::remove(desktop / "Sketch (macOS).lnk");
-    fs::remove(programs / L"Čarobnjak.lnk"); fs::remove(desktop / L"Čarobnjak.lnk");
-    fs::remove(programs); fs::remove(desktop);
     fs::remove(redirected / "report.txt"); fs::remove(redirected);
     fs::remove(password_file); fs::remove(root / "apps.json");
     fs::remove(root / "runtime" / "config" / "guest"); fs::remove(root / "runtime" / "config");

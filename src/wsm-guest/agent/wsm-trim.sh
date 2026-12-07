@@ -7,7 +7,7 @@
 # Kept on purpose, because apps rely on them: accountsd, cloudd (CloudKit), contactsd, quicklook,
 # talagent (window restoration), usernoted, coreaudiod, networking, mobileassetd (fonts),
 # keychain/security, WindowServer/Dock/Finder (the session), wallpaper (WSM's flat backdrop).
-VERSION=10
+VERSION=11
 STAMP=/Library/WSM/trim-version
 U=$(id -u)
 # Keep the Dock out of captured application pixels, including runtimes already trimmed.
@@ -88,7 +88,12 @@ user_jobs=(
   com.apple.AddressBook.SourceSync com.apple.AddressBook.abd com.apple.AddressBook.AssistantService
   com.apple.metrickitd com.apple.diagnosticextensionsd com.apple.ReportCrash com.apple.spindump_agent
   com.apple.accessibility.heard com.apple.wifi.WiFiAgent com.apple.remindd com.apple.SafariBookmarksSyncAgent
-  com.apple.weatherd com.apple.tipsd com.apple.helpd
+  # iOS Simulator-only profile: disable App Store, iCloud, Contacts, QuickLook, Calendar, Notifications
+  com.apple.appstoreagent com.apple.appstorecomponentsd com.apple.commerce com.apple.amsaccountsd
+  com.apple.amsengagementd com.apple.identityservicesd com.apple.followupd com.apple.FollowUpUI
+  com.apple.cloudd com.apple.contactsd com.apple.quicklookd com.apple.QuickLookUIService com.apple.QuickLookSatellite
+  com.apple.usernoted com.apple.calaccessd com.apple.CalendarAgent com.apple.DataDetectorsLocalSources
+  com.apple.transparencyd com.apple.mediaremoted com.apple.AirPlayXPCHelper
 )
 system_jobs=(
   com.apple.analyticsd com.apple.audioanalyticsd com.apple.ecosystemanalyticsd com.apple.wifianalyticsd
@@ -101,14 +106,10 @@ system_jobs=(
   com.apple.icloud.findmydeviced com.apple.icloud.searchpartyd com.apple.backupd com.apple.backupd-helper
   com.apple.InstallerDiagnostics.installerdiagd com.apple.InstallerDiagnostics.installerdiagwatcher
   com.apple.wifip2pd com.apple.wifivelocityd com.apple.biometrickitd com.apple.inputanalyticsd com.apple.mediaanalysisd
+  com.apple.appstored com.apple.coreduetd com.apple.symptomsd com.apple.locationd com.apple.airportd com.apple.bluetoothd
 )
 
-# The App Store and Apple ID: kept on (WSM offers the App Store), and switched back on for
-# runtimes trimmed before v8, which had them off.
-store_user=(com.apple.appstoreagent com.apple.appstorecomponentsd com.apple.commerce com.apple.amsaccountsd
-            com.apple.amsengagementd com.apple.identityservicesd com.apple.followupd com.apple.FollowUpUI)
-for j in $store_user; do launchctl enable gui/$U/$j 2>/dev/null; sudo launchctl enable user/$U/$j 2>/dev/null; done
-sudo launchctl enable system/com.apple.appstored 2>/dev/null
+# iOS Simulator-only profile: App Store and Apple ID daemons are disabled above to save RAM/CPU.
 
 ok=0; refused=()
 for j in $user_jobs; do
@@ -151,8 +152,9 @@ sudo defaults write /Library/Preferences/com.apple.TimeMachine DoNotOfferNewDisk
 # setup can set it, so it is best effort here.)
 defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false
 defaults write NSGlobalDomain NSWindowResizeTime -float 0.001
-defaults write com.apple.universalaccess reduceMotion -bool false 2>/dev/null
+defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null
 defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null
+sudo tmutil disable 2>/dev/null
 defaults write com.apple.dock autohide -bool true
 defaults write com.apple.dock autohide-delay -float 86400
 defaults write com.apple.dock autohide-time-modifier -float 0

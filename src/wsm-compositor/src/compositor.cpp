@@ -173,6 +173,10 @@ struct RootlessCompositor::Impl {
             err = "QueryInterface(IDXGIDevice) failed";
             return false;
         }
+        ComPtr<IDXGIDevice1> dxgi_device1;
+        if (SUCCEEDED(dxgi_device.As(&dxgi_device1))) {
+            dxgi_device1->SetMaximumFrameLatency(1);
+        }
 
         ComPtr<IDXGIAdapter> adapter;
         if (SUCCEEDED(dxgi_device->GetAdapter(&adapter))) {

@@ -4,10 +4,12 @@
 #include "wsm/compositor.hpp"
 #include "wsm/services.hpp"
 #include "wsm/app_registry.hpp"
-#include "wsm/shell_integration.hpp"
 #include "wsm/paths.hpp"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#pragma comment(lib, "ws2_32.lib")
 #include <tlhelp32.h>
 #include <shlobj.h>
 #include <filesystem>
@@ -16,17 +18,39 @@
 #include <string>
 #include <vector>
 
+static std::string wsmd_http(const std::string& method, const std::string& path, const std::string& body = {}) {
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return {};
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(17421);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { closesocket(s); return {}; }
+    std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:17421\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    send(s, req.data(), static_cast<int>(req.size()), 0);
+    std::string resp;
+    char buf[4096];
+    int n = 0;
+    while ((n = recv(s, buf, sizeof(buf), 0)) > 0) resp.append(buf, n);
+    closesocket(s);
+    auto sep = resp.find("\r\n\r\n");
+    return sep == std::string::npos ? resp : resp.substr(sep + 4);
+}
+
 static void print_usage() {
-    std::cout << "WSM — Windows Subsystem for macOS (CLI v0.1.0)\n"
+    std::cout << "WSM iOS Simulator Edition (CLI)\n"
               << "Usage:\n"
+              << "  wsm sim launch [udid]   Wake runtime, boot & launch iOS Simulator\n"
+              << "  wsm sim devices         List available iOS Simulator devices (JSON)\n"
+              << "  wsm sim shutdown [udid] Shut down a simulator device (or all)\n"
+              << "  wsm sim erase <udid>    Erase a simulator device\n"
+              << "  wsm sim openurl <url>   Open a URL inside the booted simulator\n"
+              << "  wsm sim tune            Run aggressive iOS Simulator performance tuning\n"
               << "  wsm doctor              Probe WHPX, Vulkan/GPU, storage, and host readiness\n"
               << "  wsm vm-cmd              Print the configured QEMU WHPX + reims-vgpu command\n"
-              << "  wsm inspect <path>      Inspect a macOS .app bundle or Mach-O binary\n"
-              << "  wsm apps                List registered macOS applications\n"
-              << "  wsm import <path>       Import a macOS .app/.dmg/.pkg and create Start Menu shortcut\n"
-              << "  wsm open <path>         Handle double-clicked .dmg/.pkg/.app from Windows Explorer\n"
-              << "  wsm launch <bundle_id>  Auto-start WSM runtime and launch a registered macOS app\n"
-              << "  wsm register-shell      Register .dmg, .pkg, .app double-click handlers in Windows\n"
               << "  wsm bench               Measure real DirectComposition full-frame & dirty-rect latency\n"
               << "  wsm compositor-verify   Verify hardware DirectComposition rootless surface\n"
               << "  wsm audio-verify        Verify WASAPI low-latency audio endpoint\n";
@@ -103,25 +127,19 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (cmd == "relink-shortcuts") {
-        // Re-creates every installed app's Start menu and Desktop shortcuts (used after upgrades).
-        wsm::runtime::AppRegistry reg;
-        reg.load();
-        for (const auto& a : reg.list()) {
-            wsm::runtime::remove_app_shortcuts(a.name, a.id);
-            std::string ico = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + a.id + ".ico";
-            if (!std::filesystem::exists(ico) && !a.icon_path.empty()) wsm::runtime::convert_icns_to_ico(a.icon_path, ico);
-            std::string lnk;
-            bool ok = wsm::runtime::create_app_start_menu_shortcut(a.name, a.id, ico, lnk);
-            std::cout << (ok ? "linked  " : "FAILED  ") << a.name << "  " << lnk << "\n";
-        }
-        std::error_code ec;
-        PWSTR p = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &p))) {
-            std::filesystem::path old = std::filesystem::path(p) / L"WSM Apps";
-            if (std::filesystem::is_empty(old, ec)) std::filesystem::remove(old, ec);
-        }
-        CoTaskMemFree(p);
+    if (cmd == "sim") {
+        std::string sub = argc >= 3 ? argv[2] : "launch";
+        std::string arg = argc >= 4 ? argv[3] : "";
+        std::string out;
+        if (sub == "devices") out = wsmd_http("GET", "/api/simulator/devices");
+        else if (sub == "launch") out = wsmd_http("POST", "/api/simulator/launch", arg);
+        else if (sub == "shutdown") out = wsmd_http("POST", "/api/simulator/shutdown", arg);
+        else if (sub == "erase") out = wsmd_http("POST", "/api/simulator/erase", arg);
+        else if (sub == "openurl") out = wsmd_http("POST", "/api/simulator/openurl", arg);
+        else if (sub == "tune") out = wsmd_http("POST", "/api/simulator/tune");
+        else { print_usage(); return 1; }
+        if (out.empty()) { std::cerr << "Could not connect to wsmd on 127.0.0.1:17421. Is wsmd running?\n"; return 1; }
+        std::cout << out << "\n";
         return 0;
     }
 
@@ -168,79 +186,6 @@ int main(int argc, char** argv) {
         wsm::core::VmManager vm;
         wsm::core::VmConfig cfg;
         std::cout << vm.build_qemu_command(cfg) << "\n";
-        return 0;
-    }
-
-    if (cmd == "inspect" && argc >= 3) {
-        wsm::runtime::AppBundleInfo info;
-        std::string err;
-        if (!wsm::runtime::inspect_macos_app(argv[2], info, err)) {
-            std::cerr << "Error: " << err << "\n";
-            return 1;
-        }
-        std::cout << "Name:       " << info.name << "\n"
-                  << "Bundle ID:  " << info.id << "\n"
-                  << "Version:    " << info.version << "\n"
-                  << "Min macOS:  " << info.min_macos << "\n"
-                  << "Arch:       " << wsm::runtime::arch_to_string(info.arch) << "\n"
-                  << "ARM64 JIT:  " << (info.requires_arm64_translation ? "required" : "native x86_64") << "\n"
-                  << "Executable: " << info.executable_path << "\n";
-        return 0;
-    }
-
-    if (cmd == "apps") {
-        wsm::runtime::AppRegistry reg;
-        reg.load();
-        std::cout << reg.to_json();
-        return 0;
-    }
-
-    if (cmd == "import" && argc >= 3) {
-        wsm::runtime::AppRegistry reg;
-        reg.load();
-        wsm::runtime::AppBundleInfo info;
-        std::string err;
-        if (!reg.register_app(argv[2], info, err)) {
-            std::cerr << "Import failed: " << err << "\n";
-            return 1;
-        }
-        std::string ico_out = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + info.id + ".ico";
-        if (!info.icon_path.empty()) {
-            wsm::runtime::convert_icns_to_ico(info.icon_path, ico_out);
-        }
-        std::string lnk_path;
-        wsm::runtime::create_app_start_menu_shortcut(info.name, info.id, ico_out, lnk_path);
-        std::cout << "Imported: " << info.name << " (" << info.id << ") ["
-                  << wsm::runtime::arch_to_string(info.arch) << "]\n"
-                  << "Start Menu: " << lnk_path << "\n";
-        return 0;
-    }
-
-    if (cmd == "open" && argc >= 3) {
-        // Double-click handler for .dmg / .pkg / .app from Windows Explorer
-        wsm::runtime::AppRegistry reg;
-        reg.load();
-        wsm::runtime::AppBundleInfo info;
-        std::string err;
-        if (!reg.register_app(argv[2], info, err)) {
-            std::cerr << "Open failed: " << err << "\n";
-            return 1;
-        }
-        std::string ico_out = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + info.id + ".ico";
-        if (!info.icon_path.empty()) wsm::runtime::convert_icns_to_ico(info.icon_path, ico_out);
-        std::string lnk;
-        wsm::runtime::create_app_start_menu_shortcut(info.name, info.id, ico_out, lnk);
-        std::cout << "Registered & ready to launch: " << info.name << " (" << info.id << ")\n";
-        return 0;
-    }
-
-    if (cmd == "register-shell") {
-        std::string err;
-        if (!wsm::runtime::register_windows_shell_associations(wsm::core::resolve_wsm_root() + "\\build\\native\\bin\\wsm.exe", err)) {
-            std::cerr << "Shell registration failed: " << err << "\n";
-            return 1;
-        }
-        std::cout << "Registered Windows Explorer double-click handlers for .dmg, .pkg, and .app (HKCU).\n";
         return 0;
     }
 

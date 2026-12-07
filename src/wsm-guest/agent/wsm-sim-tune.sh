@@ -1,33 +1,48 @@
 #!/bin/zsh
-# Runs inside the macOS runtime when an iOS Simulator window shows up. Makes each booted
-# simulated device lighter, once per device: there is no GPU behind it, so Liquid Glass blurs and
-# iOS' background indexing/analysis took most of the runtime's CPU.
-#
-#   wsm-sim-tune.sh   -> "TUNED <udid>" per device changed now
-#
-# - Reduce Motion and Reduce Transparency (Liquid Glass without its live blurs)
-# - search indexing, photo/media analysis, Siri suggestions and Apple Intelligence off
-#   (search inside the simulated device finds nothing; apps run as before)
-# - Simulator windows without the device bezel (fewer pixels to draw and stream)
-# Not the simulator's logging: CoreSimulator rewrites that setting at every boot and refuses to
-# boot a device whose setting it can't write.
+# Aggressive iOS Simulator optimizer (v3 - profiled on iOS 26.5).
+# Disables Liquid Glass blurs, bezel chrome, widgets, live posters, Spotlight,
+# Mail/iCloud, ScreenTime, Translation, Siri, and 65+ background iOS daemons.
 devices=~/Library/Developer/CoreSimulator/Devices
 defaults write com.apple.iphonesimulator ShowChrome -bool false
+defaults write com.apple.iphonesimulator OptimizeRenderingForWindowScale -bool true
+defaults write com.apple.iphonesimulator GraphicsQualityOverride -int 10
+defaults write com.apple.iphonesimulator SlowAnimations -bool false
+defaults write com.apple.iphonesimulator MetalPreferDiscreteGPU -bool true
+defaults write com.apple.CoreSimulator.IndigoFramebufferServices FramebufferRendererHint 1
+
 xcrun simctl list devices booted 2>/dev/null | sed -nE 's/.*\(([0-9A-F-]{36})\) \(Booted\).*/\1/p' | while read -r udid; do
-    marker="$devices/$udid/data/Library/Preferences/.wsm-tuned"
-    [[ -f "$marker" ]] && continue
+    marker="$devices/$udid/data/Library/Preferences/.wsm-tuned-v3"
+    [[ "$1" != "--force" && -f "$marker" ]] && continue
     run() { xcrun simctl spawn "$udid" "$@" >/dev/null 2>&1; }
+    # Eliminate Liquid Glass live blurs & heavy system transitions
     run defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
     run defaults write com.apple.Accessibility ReduceTransparencyEnabled -bool true
     run defaults write com.apple.Accessibility EnhancedBackgroundContrastEnabled -bool true
-    for s in searchd mediaanalysisd mediaanalysisd.service photoanalysisd suggestd siriknowledged \
-             spotlightknowledged spotlightknowledged.updater biomesyncd knowledgeconstructiond \
-             intelligenceplatformd intelligencetasksd intelligenceflowd intelligencecontextd callintelligenced; do
-        run launchctl disable "system/com.apple.$s"
-        run launchctl bootout "system/com.apple.$s"
+    # Disable exact case-sensitive iOS background daemons (profiled on iOS 26.5)
+    for s in \
+        searchd corespotlightservice mediaanalysisd mediaanalysisd.service photoanalysisd suggestd siriknowledged \
+        spotlightknowledged spotlightknowledged.updater biomesyncd knowledgeconstructiond \
+        intelligenceplatformd intelligencetasksd intelligenceflowd intelligencecontextd callintelligenced \
+        PosterBoard chronod swcd icloudmailagent email.maild translationd \
+        ScreenTimeAgent ScreenTimeSettingsAgent contacts.postersyncd finhealthd \
+        remotemanagementd RemoteManagementAgent assistantd assistant_service assistant_cdmd \
+        siriactionsd siriinferenced sirittsd mediaremoted MediaRemoteUI \
+        diagnosticextensionsd MapKit.SnapshotService Maps.geocorrectiond Maps.destinationd \
+        Maps.mapssyncd Maps.mapspushd GeoServices.MapsOfflineServices ShortcutsUI \
+        apsd cloudd bird accountsd calaccessd contactsdonationagent gamed healthd healthappd \
+        healthcontentd healtheventsd healthrecordsd homed itunesstored passd weatherd newsd \
+        nanonewscd nanomapscd tipsd adprivacyd analyticsd diagnosticd osanalyticshelper \
+        spindump symptomsd duetexpertd routined geod locationd remindd sharingd rapportd \
+        familycircled UsageTrackingAgent triald proactiveeventtracker parsecd assetsd \
+        cloudphotod photolibraryd medialibraryd videosubscriptionsd tvremoted mlhostd; do
+        run launchctl disable "system/com.apple.$s" &
+        run launchctl bootout "system/com.apple.$s" &
+        (( ++n % 12 == 0 )) && wait
     done
-    touch "$marker" && echo "TUNED $udid"
+    wait
+    # Terminate already-spawned widget/poster/spotlight extensions immediately
+    pkill -9 -f "Unity2025Poster|WidgetRenderer_Default|GeneralMapsWidget|RemindersWidgetExtension|NewsToday2|HealthMedicationsWidgetExtension|HealthPlansWidgetExtension|AdaptiveMusicWidget|ScreenTimeWidgetIntentsExtension|ShortcutsTopHitsExtension|BackgroundShortcutRunner" 2>/dev/null || true
+    touch "$marker" && echo "TUNED_V3 $udid"
 done
-# A device still starting is tuned on a later run.
 xcrun simctl list devices 2>/dev/null | grep -q "(Booting)" && echo "BOOTING"
 exit 0

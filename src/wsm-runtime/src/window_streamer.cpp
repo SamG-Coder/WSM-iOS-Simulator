@@ -569,35 +569,6 @@ void WindowStreamer::mount_share() {
         quick("mount | grep -q \" on $HOME/Windows \" && umount ~/Windows; true", nullptr, 30000);
 }
 
-// Icons for the "System Apps" folder (Finder, Calculator, ...), rendered inside macOS once and
-// unpacked to runtime\apps\icons\system\<bundle id>.png. Without them the folder showed
-// letters until each app had been opened once (#141).
-void WindowStreamer::fetch_system_icons() {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const std::string dir = root_ + "\\runtime\\apps\\icons\\system";
-    if (fs::exists(dir + "\\complete", ec)) return;
-    if (!copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-system-icons.sh", "Library/Caches/WSM/wsm-system-icons.sh")) return;
-    std::string out;
-    if (guest_exec("zsh ~/Library/Caches/WSM/wsm-system-icons.sh ~/Library/Caches/WSM/system-icons.tar", &out, 11 * 60 * 1000) != 0) return;
-    int done = 0, total = 0;
-    const auto at = out.find("ICONS ");
-    if (at == std::string::npos || std::sscanf(out.c_str() + at + 6, "%d %d", &done, &total) < 1 || done <= 0) return;
-    fs::create_directories(dir, ec);
-    const std::string tar = dir + "\\system-icons.tar";
-    if (!copy_from_guest("Library/Caches/WSM/system-icons.tar", tar)) return;
-    std::wstring cmd = L"C:\\Windows\\System32\\tar.exe -xf \"" + fs::path(tar).wstring() + L"\" -C \"" + fs::path(dir).wstring() + L"\"";
-    STARTUPINFOW si{}; si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 60000);
-        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-    }
-    fs::remove(tar, ec);
-    // A few bundles have no identifier; a slow first run that stopped early is retried next start.
-    if (total > 0 && done + 3 >= total) std::ofstream(dir + "\\complete") << done << "\n";
-}
-
 std::string WindowStreamer::check_app(const std::string& bundle_path) {
     // Opened, but no window came (#155): ask macOS why. "CHECK <reason> <detail>", or empty.
     if (bundle_path.empty() || bundle_path.find('\'') != std::string::npos) return {};
@@ -611,16 +582,14 @@ std::string WindowStreamer::check_app(const std::string& bundle_path) {
 }
 
 void WindowStreamer::tune_simulators() {
-    // A Simulator window appeared: make its booted devices lighter (wsm-sim-tune.sh, once per
-    // device). The window shows while a device is still booting (a first boot takes minutes):
-    // tried again every 30 s while the script reports one booting, for up to 15 minutes.
+    // Immediately apply aggressive iOS Simulator tuning (wsm-sim-tune.sh) as soon as Simulator appears.
     const int64_t now = now_ms();
-    if (now - sim_tune_ms_.load() < 20000) return;
+    if (now - sim_tune_ms_.load() < 10000) return;
     sim_tune_ms_.store(now);
     std::thread([this] {
         if (!copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-sim-tune.sh", "Library/Caches/WSM/wsm-sim-tune.sh")) return;
-        for (int round = 0; round < 30; ++round) {
-            for (int i = 0; i < (round ? 30 : 5) && running_.load(); ++i) Sleep(1000);
+        for (int round = 0; round < 45; ++round) {
+            for (int i = 0; i < (round ? 10 : 0) && running_.load(); ++i) Sleep(1000);
             if (!running_.load()) return;
             std::string out;
             guest_exec("zsh ~/Library/Caches/WSM/wsm-sim-tune.sh", &out, 120000);
@@ -823,11 +792,6 @@ void WindowStreamer::watch_loop() {
                                 trim_report_ = out;
                                 prewarm_apps();
                                 mount_share();
-                                // After the first app launch has had the disk to itself.
-                                std::thread([this] {
-                                    for (int i = 0; i < 60 && running_.load(); ++i) Sleep(1000);
-                                    if (running_.load() && watching_.load()) fetch_system_icons();
-                                }).detach();
                                 if (trc == 0) {
                                     // Defer 17 GB leftover cleanup so it never starves the user's
                                     // very first app launch right after setup completes.
@@ -1148,15 +1112,7 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
         std::string bundle = g.bundle, owner = g.owner, icon = root_ + "\\runtime\\apps\\icons\\" + g.bundle + ".ico";
         uint64_t id = d.window_id;
         // The HWND is created asynchronously on the compositor thread.
-        // Relaunching or pinning the taskbar button opens the app as its Start menu shortcut does.
-        wchar_t exe[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        const std::filesystem::path launcher_path = std::filesystem::path(exe).parent_path() / L"wsmlaunch.exe";
-        const std::string launcher = utf8_of(launcher_path.wstring());
         std::string relaunch;
-        std::error_code exists_ec;
-        if (!bundle.empty() && bundle.find('"') == std::string::npos && std::filesystem::exists(launcher_path, exists_ec))
-            relaunch = "\"" + launcher + "\" \"" + bundle + "\"";
         std::thread([this, id, bundle, icon, relaunch, owner] {
             const bool have_icon = std::filesystem::exists(icon);
             for (int i = 0; i < 100; ++i) {   // up to 5 s: a busy compositor makes it late
@@ -1237,6 +1193,7 @@ uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]
 // which parts of the screen changed and sends only those, so a blinking caret costs a few
 // hundred bytes instead of a 6 MB screen capture. Pixels land straight in fb_ (BGRX).
 void WindowStreamer::vnc_loop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     while (running_.load()) {
@@ -1339,9 +1296,10 @@ void WindowStreamer::vnc_loop() {
                     dirty_x0_ = std::min(dirty_x0_, dx0); dirty_y0_ = std::min(dirty_y0_, dy0);
                     dirty_x1_ = std::max(dirty_x1_, dx1); dirty_y1_ = std::max(dirty_y1_, dy1);
                 }
+                // Pipeline the next incremental request to QEMU before waking the compositor thread.
+                ok = request(true);
                 cap_kick_.store(true);
                 cap_cv_.notify_one();
-                ok = request(true);
             } else if (type == 1) {                            // SetColourMapEntries (unused)
                 if (!sock_read(s, b, 5)) break;
                 std::vector<uint8_t> skip(static_cast<size_t>(be16(b + 3)) * 6);
@@ -1365,12 +1323,14 @@ void WindowStreamer::capture_loop() {
     std::vector<uint8_t> shot, crop;                 // shot: screendump pixels (RGB)
     uint64_t shot_seq = 0;                           // the dump_loop frame in `shot`
     std::map<uint32_t, std::vector<uint8_t>> prev;   // last presented pixels per window
+    std::map<uint32_t, std::vector<uint8_t>> scratch; // reusable per-window crop buffer (zero alloc per frame)
     std::map<uint32_t, std::tuple<int, int, int, int>> prev_geom;
     // Per window: pixels known to be its own (taken only while the stack was settled). Covered
     // parts are filled from here, so another app's pixels can never get stuck in a window.
     std::map<uint32_t, std::vector<uint8_t>> clean;
     std::set<uint32_t> redo;                          // shown while unsettled: render again once settled
     int64_t last_full = 0;
+    int64_t last_debug_snap_ms = 0;
     while (running_.load()) {
         std::vector<GuestWin> list;
         uint64_t resizing = 0;
@@ -1383,6 +1343,7 @@ void WindowStreamer::capture_loop() {
         }
         auto alive = [&](uint32_t wid) { for (auto& g : list) if (g.wid == wid) return true; return false; };
         for (auto it = prev.begin(); it != prev.end();) it = alive(it->first) ? std::next(it) : prev.erase(it);
+        for (auto it = scratch.begin(); it != scratch.end();) it = alive(it->first) ? std::next(it) : scratch.erase(it);
         for (auto it = prev_geom.begin(); it != prev_geom.end();) it = alive(it->first) ? std::next(it) : prev_geom.erase(it);
         for (auto it = clean.begin(); it != clean.end();) it = alive(it->first) ? std::next(it) : clean.erase(it);
         const bool settled = now_ms() - stack_changed_ms_.load() > 250;
@@ -1425,7 +1386,7 @@ void WindowStreamer::capture_loop() {
             dx0 = dirty_x0_; dy0 = dirty_y0_; dx1 = dirty_x1_; dy1 = dirty_y1_;
             dirty_x0_ = dirty_y0_ = INT_MAX; dirty_x1_ = dirty_y1_ = 0;
             if (fw <= 0 || fh <= 0) { fb_lock.unlock(); Sleep(50); continue; }
-            if (now_ms() - last_full > 2000) { dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh; last_full = now_ms(); }
+            if (now_ms() - last_full > 15000) { dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh; last_full = now_ms(); }
         } else {
             // The newest screendump from dump_loop (it already captures the next one meanwhile).
             dump_wanted_ms_.store(now_ms());
@@ -1448,10 +1409,11 @@ void WindowStreamer::capture_loop() {
         }
 
         int sw, sh;
-        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+        bool need_menubar_scan = false;
+        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; need_menubar_scan = (menubar_h_ == 0 || menubar_pid_ != 0); }
         double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
         compositor_.set_frame_density(static_cast<float>(sx));
-        if (dy0 < static_cast<int>(48 * sy) && fw > 200 && fh > 100) {
+        if (need_menubar_scan && dy0 < static_cast<int>(48 * sy) && fw > 200 && fh > 100) {
             // The runtime's menu bar: its height (rows the colour of its top row), and the
             // app's menus between the Apple logo and the first long gap (the status icons are
             // far to the right).
@@ -1485,8 +1447,9 @@ void WindowStreamer::capture_loop() {
             }
         }
 
-        struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; std::vector<uint8_t> px; double radius = 24; };
+        struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; double radius = 24; };
         std::vector<Out> outs;
+        outs.reserve(list.size());
         for (const GuestWin& g : list) {
             int px = static_cast<int>(g.x * sx), py = static_cast<int>(g.y * sy);
             int pw = static_cast<int>(g.w * sx), ph = static_cast<int>(g.h * sy);
@@ -1534,21 +1497,35 @@ void WindowStreamer::capture_loop() {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (auto wi = wins_.find(g.wid); wi != wins_.end()) wi->second.covered_rects = static_cast<int>(cover.size());
             }
-            Out o{g.wid, pw, ph, 0, ph - 1, true, {}};
-            o.radius = full.count(g.wid) ? 0.0 : (app_layer(g.layer) ? 24.0 : 8.0) * std::min(sx, sy);
-            o.px.resize(static_cast<size_t>(pw) * ph * 4);
             const size_t stride = static_cast<size_t>(pw) * 4;
-            for (int row = 0; row < ph; ++row) {
+            const size_t need_bytes = stride * static_cast<size_t>(ph);
+            auto& buf = scratch[g.wid];
+            auto prev_it = prev.find(g.wid);
+            const bool can_partial = vnc && !geom_changed && !must_redo && cover.empty() &&
+                                     prev_it != prev.end() && prev_it->second.size() == need_bytes &&
+                                     buf.size() == need_bytes;
+            Out o{g.wid, pw, ph, 0, ph - 1, !can_partial, 24.0};
+            if (can_partial) {
+                o.y0 = std::max(0, dy0 - py);
+                o.y1 = std::min(ph - 1, dy1 - 1 - py);
+                if (o.y0 > o.y1) continue;
+            } else {
+                buf.resize(need_bytes);
+            }
+            o.radius = full.count(g.wid) ? 0.0 : (app_layer(g.layer) ? 24.0 : 8.0) * std::min(sx, sy);
+            const int row_begin = can_partial ? o.y0 : 0;
+            const int row_end = can_partial ? (o.y1 + 1) : ph;
+            for (int row = row_begin; row < row_end; ++row) {
                 const uint8_t* r = src + (static_cast<size_t>(py + row) * fw + px) * bpp;
-                if (bpp == 4) { std::memcpy(&o.px[row * stride], r, stride); continue; }
-                uint8_t* d = &o.px[row * stride];
+                if (bpp == 4) { std::memcpy(&buf[row * stride], r, stride); continue; }
+                uint8_t* d = &buf[row * stride];
                 for (int c = 0; c < pw; ++c, r += 3, d += 4) { d[0] = r[2]; d[1] = r[1]; d[2] = r[0]; d[3] = 255; }
             }
             if (!cover.empty()) {
                 // Keep this window's own last pixels there; never seen yet: its own background
                 // (most common colour of a row through its uncovered content).
                 auto pit = clean.find(g.wid);
-                const bool have_prev = pit != clean.end() && pit->second.size() == o.px.size();
+                const bool have_prev = pit != clean.end() && pit->second.size() == buf.size();
                 uint8_t fill[4] = {236, 236, 236, 255};
                 if (!have_prev) {
                     std::map<uint32_t, int> hist;
@@ -1557,7 +1534,7 @@ void WindowStreamer::capture_loop() {
                             bool hid = false;
                             for (auto& rc : cover) hid |= c >= rc.x0 && c < rc.x1 && row >= rc.y0 && row < rc.y1;
                             if (hid) continue;
-                            const uint8_t* q = &o.px[(static_cast<size_t>(row) * pw + c) * 4];
+                            const uint8_t* q = &buf[(static_cast<size_t>(row) * pw + c) * 4];
                             hist[q[0] | (q[1] << 8) | (q[2] << 16)]++;
                         }
                     int best = 0;
@@ -1566,43 +1543,60 @@ void WindowStreamer::capture_loop() {
                 }
                 for (auto& rc : cover)
                     for (int row = rc.y0; row < rc.y1; ++row) {
-                        uint8_t* d = &o.px[(static_cast<size_t>(row) * pw + rc.x0) * 4];
+                        uint8_t* d = &buf[(static_cast<size_t>(row) * pw + rc.x0) * 4];
                         const size_t n = static_cast<size_t>(rc.x1 - rc.x0) * 4;
                         if (have_prev) std::memcpy(d, &pit->second[(static_cast<size_t>(row) * pw + rc.x0) * 4], n);
                         else for (size_t i = 0; i < n; i += 4) std::memcpy(d + i, fill, 4);
                     }
             }
-            if (settled) clean[g.wid] = o.px;     // the stack is settled: these pixels are its own
-            else if (auto ci = clean.find(g.wid); ci != clean.end() && ci->second.size() != o.px.size()) clean.erase(ci);
+            if (settled && !cover.empty()) clean[g.wid] = buf;
+            else if (auto ci = clean.find(g.wid); ci != clean.end() && ci->second.size() != buf.size()) clean.erase(ci);
             prev_geom[g.wid] = geom;
-            outs.push_back(std::move(o));
+            outs.push_back(o);
         }
         if (fb_lock.owns_lock()) fb_lock.unlock();  // the VNC thread may write again
 
+        const int64_t snap_now = now_ms();
+        const bool take_debug_snap = (snap_now - last_debug_snap_ms) >= 1000;
+        if (take_debug_snap) last_debug_snap_ms = snap_now;
+
         for (Out& o : outs) {
+            auto& buf = scratch[o.wid];
             const size_t stride = static_cast<size_t>(o.pw) * 4;
-            if (bpp == 4) for (size_t i = 3; i < o.px.size(); i += 4) o.px[i] = 255;
-            round_window_pixels(o.px.data(), o.pw, o.ph, o.radius);
+            const int r_begin = o.full ? 0 : std::clamp(o.y0, 0, o.ph);
+            const int r_end = o.full ? o.ph : std::clamp(o.y1 + 1, r_begin, o.ph);
+            if (bpp == 4 && r_end > r_begin) {
+                uint32_t* p32 = reinterpret_cast<uint32_t*>(buf.data() + static_cast<size_t>(r_begin) * stride);
+                const size_t n32 = static_cast<size_t>(r_end - r_begin) * static_cast<size_t>(o.pw);
+                for (size_t i = 0; i < n32; ++i) p32[i] |= 0xFF000000u;
+            }
+            const int corner_ext = o.radius >= 1.0 ? static_cast<int>(std::ceil(o.radius)) : 0;
+            if (corner_ext > 0 && (o.full || r_begin < corner_ext || r_end > o.ph - corner_ext)) {
+                round_window_pixels(buf.data(), o.pw, o.ph, o.radius, r_begin, r_end);
+            }
             // Only upload the rows that changed since the last frame of this window.
             auto& last = prev[o.wid];
-            o.full = last.size() != o.px.size();
+            if (last.size() != buf.size()) o.full = true;
             if (!o.full) {
-                while (o.y0 < o.ph && std::memcmp(&last[o.y0 * stride], &o.px[o.y0 * stride], stride) == 0) ++o.y0;
-                if (o.y0 == o.ph) continue;  // unchanged
-                while (o.y1 > o.y0 && std::memcmp(&last[o.y1 * stride], &o.px[o.y1 * stride], stride) == 0) --o.y1;
+                int y0 = r_begin;
+                int y1 = r_end - 1;
+                while (y0 <= y1 && std::memcmp(&last[y0 * stride], &buf[y0 * stride], stride) == 0) ++y0;
+                if (y0 > y1) continue;  // unchanged
+                while (y1 > y0 && std::memcmp(&last[y1 * stride], &buf[y1 * stride], stride) == 0) --y1;
+                o.y0 = y0; o.y1 = y1;
             }
-            bool ok = o.full ? compositor_.present_bgra_frame(kIdBase | o.wid, o.pw, o.ph, o.pw * 4, o.px.data())
-                             : compositor_.present_bgra_frame(kIdBase | o.wid, o.pw, o.ph, o.pw * 4, o.px.data(),
+            bool ok = o.full ? compositor_.present_bgra_frame(kIdBase | o.wid, o.pw, o.ph, o.pw * 4, buf.data())
+                             : compositor_.present_bgra_frame(kIdBase | o.wid, o.pw, o.ph, o.pw * 4, buf.data(),
                                                               0, o.y0, o.pw, o.y1 - o.y0 + 1);
             if (!ok) continue;
             frames_.fetch_add(1);
             if (diag_wait_.exchange(false)) diag_lat_ms_.store(now_ms() - last_input_ms_.load());
-            // Find the yellow/green title-bar buttons (BGRA) in the top-left corner.
-            if (o.full || o.y0 < 56) {
+            // Find the yellow/green title-bar buttons (BGRA) once on full frames.
+            if (o.full) {
                 long yx = 0, yy = 0, yn = 0, gx = 0, gy = 0, gn = 0;
                 for (int ry = 0; ry < std::min(o.ph, 56); ++ry)
                     for (int rx = 0; rx < std::min(o.pw, 110); ++rx) {
-                        const uint8_t* q = &o.px[(static_cast<size_t>(ry) * o.pw + rx) * 4];
+                        const uint8_t* q = &buf[(static_cast<size_t>(ry) * o.pw + rx) * 4];
                         if (q[3] < 200) continue;
                         if (q[2] > 220 && q[1] > 150 && q[1] < 215 && q[0] < 110) { yx += rx; yy += ry; ++yn; }
                         else if (q[1] > 160 && q[2] < 130 && q[0] < 130) { gx += rx; gy += ry; ++gn; }
@@ -1614,12 +1608,18 @@ void WindowStreamer::capture_loop() {
                     if (gn > 30) { w->second.zoom_x = static_cast<int>(gx / gn); w->second.zoom_y = static_cast<int>(gy / gn); }
                 }
             }
-            {
+            if (o.full) {
+                last = buf;
+            } else {
+                std::memcpy(&last[static_cast<size_t>(o.y0) * stride],
+                            &buf[static_cast<size_t>(o.y0) * stride],
+                            static_cast<size_t>(o.y1 - o.y0 + 1) * stride);
+            }
+            if (o.full || take_debug_snap) {
                 std::lock_guard<std::mutex> lk(frame_mu_);
                 Frame& fr = frames_by_win_[o.wid];
-                fr.w = o.pw; fr.h = o.ph; fr.px = o.px;
+                fr.w = o.pw; fr.h = o.ph; fr.px = last;
             }
-            last = std::move(o.px);
         }
 
         if (vnc) {
@@ -1668,7 +1668,7 @@ void WindowStreamer::queue_abs(int gx, int gy, bool urgent) {
 }
 
 void WindowStreamer::input_loop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     // Its own QMP connection, kept open: every key and click paid a connect and handshake.
     const std::string vmd = root_ + "\\runtime\\reims-ctl\\vms\\wsm-default";
     wsm::core::QmpSession qmp(vmd + "\\wsm-in.sock", vmd + "\\qmp.sock");

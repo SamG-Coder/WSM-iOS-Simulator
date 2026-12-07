@@ -69,6 +69,8 @@ public:
     void mount_share();
     // Reconnects the window watcher now (after the runtime resumes).
     void kick();
+    // iOS Simulator devices without Liquid Glass blurs and background indexing (wsm-sim-tune.sh).
+    void tune_simulators();
 
     bool watching() const noexcept { return watching_.load(); }
     bool desktop_ready() const noexcept { return watching_ && setup_detection_known_ && !setup_active_; }
@@ -246,12 +248,8 @@ private:
     // Once, after setup: macOS is up and answering, so the installer is no longer needed.
     // Deletes its leftovers inside macOS and the installer images on Windows (~19 GB).
     void post_setup_cleanup();
-    // Instant start: recently used apps are read into macOS's memory, and the most recent one
-    // is started hidden, so opening it only has to show a window that already exists.
+    // Instant start: recently used apps are read into macOS's memory.
     void prewarm_apps();
-    void fetch_system_icons();
-    // iOS Simulator devices without Liquid Glass blurs and background indexing (wsm-sim-tune.sh).
-    void tune_simulators();
     std::atomic<int64_t> sim_tune_ms_{0};
     void remember_recent(const std::string& bundle_id);
     std::mutex recent_mu_;

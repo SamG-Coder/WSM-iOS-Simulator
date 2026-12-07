@@ -163,11 +163,17 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
     ensure_free_ssh_port();
     std::string out;
     if (reims("start " + vm_, &out) != 0) { err = "The macOS runtime didn't start."; return false; }
+    if (uint32_t p = pid()) {
+        if (HANDLE h = OpenProcess(PROCESS_SET_INFORMATION, FALSE, p)) {
+            SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS);
+            CloseHandle(h);
+        }
+    }
     return done();
 }
 
 void RuntimeHost::resources(int& cpus, uint64_t& memory_mib) const {
-    cpus = 4; memory_mib = 5120;
+    cpus = 12; memory_mib = 14336;
     std::ifstream toml(vm_dir_ + "\\vm.toml");
     for (std::string line; std::getline(toml, line);) {
         const auto eq = line.find('=');
@@ -228,8 +234,10 @@ void RuntimeHost::apply_profile() {
     std::string d = vm_dir_;
     for (auto& c : d) if (c == '\\') c = '/';
     if (all.find("unix:" + d + "/wsm-cap.sock") == std::string::npos ||
-        all.find("l2-cache-size=32M") == std::string::npos) {
-        reims("set " + vm_ + " --extra-args \"-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -set drive.disk.l2-cache-size=32M"
+        all.find("l2-cache-size=64M") == std::string::npos ||
+        all.find("cache.no-flush=on") == std::string::npos ||
+        all.find("cache-clean-interval") != std::string::npos) {
+        reims("set " + vm_ + " --extra-args \"-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -set drive.disk.discard=unmap -set drive.disk.cache.no-flush=on -set drive.disk.l2-cache-size=64M"
               " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-in.sock,server=on,wait=off") +
               " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-cap.sock,server=on,wait=off") + "\"");
     }
